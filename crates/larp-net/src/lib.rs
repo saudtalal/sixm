@@ -14,9 +14,12 @@
 
 #[allow(dead_code)]
 mod ambient_registry;
+pub mod batch;
 pub mod client;
 mod compact_pose;
 mod compact_state;
+pub mod delta;
+pub mod entity;
 mod feed;
 pub mod fluxer;
 pub mod identity;
@@ -28,10 +31,12 @@ pub mod meet;
 pub mod nearby;
 mod outbox;
 pub mod portmap;
+pub mod quantize;
 pub mod socket;
 pub mod proto;
 pub mod world;
 pub mod server;
+pub mod transport;
 pub mod update;
 pub mod tls;
 
