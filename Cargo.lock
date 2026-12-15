@@ -2794,9 +2794,11 @@ dependencies = [
 name = "sixm-server"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "larp-net",
  "mlua",
+ "quinn",
  "rusqlite",
  "serde",
  "serde_json",
