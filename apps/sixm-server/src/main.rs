@@ -66,6 +66,9 @@ mod config;
 mod fight_rig;
 mod host_check;
 mod links;
+mod messages;
+mod onesync;
+mod rate_adapter;
 mod reach;
 mod resources;
 mod scaffold;
@@ -73,6 +76,7 @@ mod restart;
 mod store;
 mod database;
 mod weather;
+mod world_loop;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use larp_net::server::{BuildPolicy, ServerOptions, HostRules, start_with_rules};
@@ -860,6 +864,7 @@ fn serve(
             admins.keys.clone(),
             |line| println!("{} {line}", stamp()),
         );
+        let onesync_actor = world_loop::WorldActorHandle::spawn();
         let port = server.addr.port();
         if to.listing.port == 0 {
             to.listing.port = port;
@@ -1105,6 +1110,7 @@ fn serve(
         let on_list = reach.on_list();
         let router = tokio::task::spawn_blocking(move || reach.close());
         let left = server.goodbye().await;
+        onesync_actor.shutdown().await;
         // Those who did leave in time are handled in any case.
         let drained = resources.settle(std::time::Duration::from_secs(10));
         if !drained {
