@@ -4,9 +4,11 @@ pub const MAP: u32 = 1;
 pub const COMPACT_POSE: u32 = 8;
 /// States without their default fields: [`crate::compact_state`].
 pub const COMPACT_STATE: u32 = 16;
-const ENABLED: u32 = COMPACT_POSE | COMPACT_STATE; // MAP stays off
+/// OneSync entity sync over a dedicated persistent reliable stream + `0xD1` datagrams.
+pub const ONESYNC: u32 = 32;
+const ENABLED: u32 = COMPACT_POSE | COMPACT_STATE | ONESYNC; // MAP stays off
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
-    let bits = local & peer.unwrap_or(0) & (MAP | COMPACT_POSE | COMPACT_STATE);
+    let bits = local & peer.unwrap_or(0) & (MAP | COMPACT_POSE | COMPACT_STATE | ONESYNC);
     (bits != 0).then_some(bits)
 }
 pub fn offer() -> Option<u32> {
@@ -72,7 +74,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(COMPACT_POSE | COMPACT_STATE));
+        assert_eq!(offer(), Some(COMPACT_POSE | COMPACT_STATE | ONESYNC));
     }
     #[test]
     fn snapshot_checks() {

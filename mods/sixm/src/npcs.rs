@@ -355,6 +355,7 @@ fn ambient(m: &Mod, g: Guid, player: Guid) -> bool {
         && !crate::objects::is_object(g)
         && !crate::is_ours(g)
         && !is_shared(g)
+        && !crate::entity_sync::is_synced_entity(g)
         && world::exists(m, g)
         && !is(m, n::IS_ENTITY_A_MISSION_ENTITY, g)
         && !game::in_any_vehicle(m, g).unwrap_or(true)
@@ -920,7 +921,7 @@ pub fn delete_car(m: &Mod, car: Guid) {
 /// The game's own driver of `car`, if it is traffic nothing of ours claims
 /// and our player is not in it.
 fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
-    if puppets::is_puppet(car) || crate::objects::is_object(car) || crate::is_ours(car) || world::vehicle_of(m, player) == Some(car) {
+    if puppets::is_puppet(car) || crate::objects::is_object(car) || crate::is_ours(car) || crate::entity_sync::is_synced_entity(car) || world::vehicle_of(m, player) == Some(car) {
         return None;
     }
     let driver = world::ped_in_seat(m, car, -1)?;
@@ -928,6 +929,7 @@ fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
         || puppets::is_puppet(driver)
         || crate::objects::is_object(driver)
         || crate::is_ours(driver)
+        || crate::entity_sync::is_synced_entity(driver)
         || is(m, n::IS_ENTITY_A_MISSION_ENTITY, driver);
     (!claimed).then_some(driver)
 }

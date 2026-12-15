@@ -44,7 +44,8 @@ pub mod tls;
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
 pub const BUILD: u32 = 191;
 
-pub use client::{Client, Event, Farewell, HISTORY, View};
+pub use bytes::Bytes;
+pub use client::{Client, Event, Farewell, HISTORY, OneSyncIngress, View};
 pub use identity::Identity;
 pub use proto::{Bundle, DriverInputs, EntityRef, Impact, ImpactKind, MAX_POSE, MAX_RADIO_TRACK_TIME_MS, MAX_SIREN_LEVEL, MAX_VEHICLE_LOOKS_PARTS, NO_SEAT, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, RADIO_ENABLED, RADIO_HAS_TRACK, ResourceRef, UNRESOLVED_SEAT_PARENT, VEHICLE_LOOKS_SLOT_LIVERY, VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, VEHICLE_LOOKS_SLOT_PAINT_TERTIARY, VEHICLE_LOOKS_SLOT_PAINT_TRIM, VEHICLE_LOOKS_SLOT_STICKER, VehicleLights, VehicleLooks, VehiclePaint, VehicleRadio, World, flags, light_flags, order_vehicle_looks_parts};
 
@@ -2164,5 +2165,155 @@ mod tests {
             a = c;
         }
         drop(a);
+    }
+
+    #[test]
+    fn onesync_stream_and_datagram_batches_round_trip_with_legacy_states() {
+        use std::sync::{Arc, Mutex};
+        use crate::batch::{DatagramBatchPacker, unpack_delta_batch};
+        use crate::delta::{QuantizedPedSnapshot, decode_ped_delta, encode_ped_delta};
+        use crate::entity::{ClientEntityPacket, EntityState, PedState, ServerEntityPacket, Vec3};
+        use crate::transport::{EntityTransportSender, read_client_entity_packet};
+
+        struct TestHook {
+            received_reliable: Arc<Mutex<Vec<(u64, ClientEntityPacket)>>>,
+            received_deltas: Arc<Mutex<Vec<(u64, u32)>>>,
+            moved_positions: Arc<Mutex<Vec<(u64, [f32; 3])>>>,
+            disconnected: Arc<Mutex<Vec<u64>>>,
+        }
+
+        impl server::OneSyncHook for TestHook {
+            fn on_peer_attached(
+                &self,
+                player_id: u64,
+                _initial_pos: [f32; 3],
+                conn: quinn::Connection,
+                send_stream: quinn::SendStream,
+                mut recv_stream: quinn::RecvStream,
+                mut datagram_rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+            ) {
+                let rel_log = Arc::clone(&self.received_reliable);
+                let delta_log = Arc::clone(&self.received_deltas);
+                tokio::spawn(async move {
+                    let mut sender = EntityTransportSender::new(conn, send_stream);
+                    let spawn_pkt = ServerEntityPacket::SpawnEntity {
+                        net_id: 77,
+                        owner_id: Some(player_id),
+                        owner_epoch: 1,
+                        state: EntityState::Ped(PedState {
+                            model_hash: 0x1234,
+                            pos: Vec3::new(10.0, 20.0, 30.0),
+                            ..Default::default()
+                        }),
+                    };
+                    let _ = sender.send_server_packet(&spawn_pkt).await;
+
+                    let snap = QuantizedPedSnapshot::from_state(&PedState {
+                        pos: Vec3::new(12.0, 20.0, 30.0),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    let delta = encode_ped_delta(77, 1, 1, &snap, None);
+                    let mut packer = DatagramBatchPacker::new(1200, 1);
+                    packer.push(&delta).unwrap();
+                    for batch in packer.finish() {
+                        let _ = sender.send_datagram_batch(batch);
+                    }
+
+                    // Keep `sender` alive while reading client reliable packets and `0xD1` datagrams.
+                    let reader = tokio::spawn(async move {
+                        while let Ok(Some(pkt)) = read_client_entity_packet(&mut recv_stream).await {
+                            rel_log.lock().unwrap().push((player_id, pkt));
+                        }
+                    });
+                    while let Some(raw) = datagram_rx.recv().await {
+                        if let Ok(batch) = unpack_delta_batch(&raw) {
+                            for d in batch.deltas {
+                                delta_log.lock().unwrap().push((player_id, d.net_id));
+                            }
+                        }
+                    }
+                    reader.abort();
+                    drop(sender);
+                });
+            }
+
+            fn on_player_moved(&self, player_id: u64, pos: [f32; 3]) {
+                self.moved_positions.lock().unwrap().push((player_id, pos));
+            }
+
+            fn on_player_disconnected(&self, player_id: u64) {
+                self.disconnected.lock().unwrap().push(player_id);
+            }
+        }
+
+        let (_rt, server, addr) = serve();
+        let hook = Arc::new(TestHook {
+            received_reliable: Arc::new(Mutex::new(Vec::new())),
+            received_deltas: Arc::new(Mutex::new(Vec::new())),
+            moved_positions: Arc::new(Mutex::new(Vec::new())),
+            disconnected: Arc::new(Mutex::new(Vec::new())),
+        });
+        server.set_onesync(hook.clone());
+
+        let client = Client::connect(&addr, "onesync", Identity::generate().unwrap()).unwrap();
+        let pid = wait_for(&client, |v| v.id.is_some()).id.unwrap();
+        assert!(client.onesync_enabled());
+
+        // Receive both the reliable SpawnEntity and the 0xD1 delta batch from the server.
+        let mut saw_spawn = false;
+        let mut saw_delta = false;
+        until(|| {
+            for item in client.take_onesync_ingress() {
+                match item {
+                    OneSyncIngress::Reliable(ServerEntityPacket::SpawnEntity { net_id: 77, .. }) => {
+                        saw_spawn = true;
+                    }
+                    OneSyncIngress::DeltaBatch(batch) => {
+                        for d in batch.deltas {
+                            let snap = decode_ped_delta(&d, None).unwrap();
+                            assert_eq!(d.net_id, 77);
+                            assert!((snap.pos.to_vec3().x - 12.0).abs() < 0.02);
+                            saw_delta = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            saw_spawn && saw_delta
+        });
+
+        // Client sends legacy PlayerState + OneSync reliable packet + OneSync 0xD1 delta batch.
+        client.send_state(PlayerState { seq: 1, pos: [5.0, 6.0, 7.0], ..Default::default() });
+        client.send_onesync_reliable(ClientEntityPacket::ReportPedDamage {
+            net_id: 77,
+            damage: 25,
+            weapon_hash: 0x362C_337E,
+            is_headshot: false,
+        });
+        let snap = QuantizedPedSnapshot::from_state(&PedState {
+            pos: Vec3::new(15.0, 20.0, 30.0),
+            ..Default::default()
+        })
+        .unwrap();
+        let client_delta = encode_ped_delta(77, 1, 2, &snap, None);
+        let mut packer = DatagramBatchPacker::new(client.onesync_max_datagram_size(), 1);
+        packer.push(&client_delta).unwrap();
+        for batch in packer.finish() {
+            client.send_onesync_delta_batch(batch);
+        }
+
+        let pid64 = u64::from(pid);
+        until(|| {
+            hook.received_reliable.lock().unwrap().iter().any(|(id, p)| {
+                *id == pid64
+                    && matches!(p, ClientEntityPacket::ReportPedDamage { net_id: 77, damage: 25, .. })
+            }) && hook.received_deltas.lock().unwrap().contains(&(pid64, 77))
+                && hook.moved_positions.lock().unwrap().iter().any(|(id, pos)| *id == pid64 && *pos == [5.0, 6.0, 7.0])
+        });
+
+        client.close();
+        until(|| hook.disconnected.lock().unwrap().contains(&pid64));
+        drop(server);
     }
 }

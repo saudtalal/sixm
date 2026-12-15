@@ -813,7 +813,7 @@ impl PlayerSpawnProof {
         let mut scan = receipt::Scan::default();
         let mark = &mut self.mark;
         let mut eligible=ped_identity::new_handles(&self.before,all.into_iter()).map(|g|{
-            let excluded = local==g || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) || crate::npcs::is_shared(g);
+            let excluded = local==g || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) || crate::npcs::is_shared(g) || crate::entity_sync::is_synced_entity(g);
             if excluded && !marked { return Ok(None); }
             let live=world::model_of(m,g).filter(|v| *v!=0);
             let other = live.is_some_and(|v|v!=model);
@@ -3387,7 +3387,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             let mut issue = 1;
             let candidates = ped_identity::new_handles(&p.npc_spawn.before, all.iter().copied()).map(|g| {
                 if g == local || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g)
-                    || crate::skin::is_own(g) || crate::npcs::is_shared(g) {
+                    || crate::skin::is_own(g) || crate::npcs::is_shared(g) || crate::entity_sync::is_synced_entity(g) {
                     return Ok(None);
                 }
                 let live = world::model_of(m, g).filter(|v| *v != 0);

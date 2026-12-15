@@ -859,6 +859,9 @@ fn serve(
         let db_owner = engine.owner_console();
         let outstanding = engine.pending_writes.clone();
         let mut onesync_actor = world_loop::WorldActorHandle::spawn();
+        server.set_onesync(std::sync::Arc::new(world_loop::ServerOneSyncHook::new(
+            onesync_actor.net_tx.clone(),
+        )));
         let onesync_bridge = onesync_actor
             .script_event_rx
             .take()

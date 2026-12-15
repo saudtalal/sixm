@@ -471,9 +471,107 @@ pub fn flush_tick_deltas(
     }
 }
 
+/// Server-side [`larp_net::server::OneSyncHook`] forwarding admitted OneSync peers,
+/// demuxed `0xD1` datagram batches, player positions, and disconnects to `run_world_loop`.
+pub struct ServerOneSyncHook {
+    net_tx: mpsc::Sender<NetToWorld>,
+}
+
+impl ServerOneSyncHook {
+    pub fn new(net_tx: mpsc::Sender<NetToWorld>) -> Self {
+        Self { net_tx }
+    }
+}
+
+impl larp_net::server::OneSyncHook for ServerOneSyncHook {
+    fn on_peer_attached(
+        &self,
+        player_id: u64,
+        initial_pos: [f32; 3],
+        conn: quinn::Connection,
+        send_stream: quinn::SendStream,
+        recv_stream: quinn::RecvStream,
+        datagram_rx: mpsc::Receiver<bytes::Bytes>,
+    ) {
+        let net_tx = self.net_tx.clone();
+        let pos = Vec3::from(initial_pos);
+        tokio::spawn(async move {
+            let _ = attach_demuxed_quic_peer(
+                player_id,
+                pos,
+                conn,
+                send_stream,
+                recv_stream,
+                datagram_rx,
+                net_tx,
+            )
+            .await;
+        });
+    }
+
+    fn on_player_moved(&self, player_id: u64, pos: [f32; 3]) {
+        let v = Vec3::from(pos);
+        if v.is_finite() {
+            let _ = self.net_tx.try_send(NetToWorld::PlayerMoved {
+                player_id,
+                pos: v,
+            });
+        }
+    }
+
+    fn on_player_disconnected(&self, player_id: u64) {
+        let _ = self
+            .net_tx
+            .try_send(NetToWorld::PlayerDisconnected { player_id });
+    }
+}
+
+/// Attaches a connected client's QUIC connection, persistent OneSync bidirectional stream,
+/// and demuxed `0xD1` datagram receiver (from `larp_net::server`) to `run_world_loop`.
+///
+/// Disconnect lifecycle is owned by `larp_net::server::depart` via `on_player_disconnected`
+/// so a replaced old connection never removes a reconnecting player's fresh session.
+pub async fn attach_demuxed_quic_peer(
+    player_id: PlayerId,
+    initial_pos: Vec3,
+    conn: quinn::Connection,
+    send_stream: quinn::SendStream,
+    recv_stream: quinn::RecvStream,
+    datagram_rx: mpsc::Receiver<bytes::Bytes>,
+    net_tx: mpsc::Sender<NetToWorld>,
+) -> Result<QuicPeerHandles, mpsc::error::SendError<NetToWorld>> {
+    let (out_tx, out_rx) = mpsc::channel(PLAYER_OUTBOUND_CAPACITY);
+    let transport_sender = EntityTransportSender::new(conn.clone(), send_stream);
+    let max_datagram_size = transport_sender.max_datagram_size_handle();
+
+    net_tx
+        .send(NetToWorld::PlayerConnected {
+            player_id,
+            initial_pos,
+            out_tx,
+            max_datagram_size: Arc::clone(&max_datagram_size),
+        })
+        .await?;
+
+    let egress_task = tokio::spawn(run_quic_egress(player_id, transport_sender, out_rx));
+    let ingress_task = tokio::spawn(run_quic_ingress_demuxed(
+        player_id,
+        conn,
+        recv_stream,
+        datagram_rx,
+        max_datagram_size,
+        net_tx,
+    ));
+
+    Ok(QuicPeerHandles {
+        ingress_task,
+        egress_task,
+    })
+}
+
 /// Attaches a connected client's QUIC connection and persistent OneSync bidirectional stream
 /// to the world actor by spawning dedicated ingress and egress Tokio tasks.
-#[allow(dead_code)] // Invoked when OneSync peer streams are accepted in Phase 4.
+#[allow(dead_code)] // Standalone direct-QUIC attachment helper for tests and direct transports.
 pub async fn attach_quic_peer(
     player_id: PlayerId,
     initial_pos: Vec3,
@@ -557,6 +655,72 @@ async fn run_quic_egress(
             }
         }
     }
+}
+
+/// Drains demuxed `0xD1` datagram batches and reliable length-prefixed packets on separate
+/// non-cancelling readers so `read_client_entity_packet` is never interrupted mid-frame.
+async fn run_quic_ingress_demuxed(
+    player_id: PlayerId,
+    conn: quinn::Connection,
+    mut recv_stream: quinn::RecvStream,
+    mut datagram_rx: mpsc::Receiver<bytes::Bytes>,
+    max_datagram_size: Arc<AtomicUsize>,
+    net_tx: mpsc::Sender<NetToWorld>,
+) {
+    let rel_tx = net_tx.clone();
+    let reliable_reader = tokio::spawn(async move {
+        loop {
+            match read_client_entity_packet(&mut recv_stream).await {
+                Ok(Some(packet)) => {
+                    if rel_tx
+                        .send(NetToWorld::EntityPacket { player_id, packet })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(TransportError::InvalidPacket) => {
+                    eprintln!("onesync: dropped invalid reliable packet from player {player_id}");
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    while let Some(bytes) = datagram_rx.recv().await {
+        let current_mtu = conn.max_datagram_size().unwrap_or(DEFAULT_FALLBACK_MTU);
+        max_datagram_size.store(current_mtu, Ordering::Relaxed);
+
+        if bytes.first().copied() != Some(DELTA_BATCH_TAG) {
+            continue;
+        }
+        match unpack_delta_batch(&bytes) {
+            Ok(batch) => {
+                for delta in batch.deltas {
+                    if net_tx
+                        .send(NetToWorld::EntityPacket {
+                            player_id,
+                            packet: ClientEntityPacket::UpdateEntityDelta(delta),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        reliable_reader.abort();
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "onesync: dropped malformed delta batch from player {player_id}: {err}"
+                );
+            }
+        }
+    }
+
+    reliable_reader.abort();
 }
 
 /// Reads inbound QUIC datagrams (`conn.read_datagram()`) and reliable length-prefixed packets

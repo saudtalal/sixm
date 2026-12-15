@@ -658,6 +658,7 @@ fn clear_replicas(m: &Mod) {
     combat::disconnected(m);
     crate::ride::reset(m);
     crate::radio::reset();
+    crate::entity_sync::clear(m);
 }
 
 /// `f` with the client, if there is one.
@@ -1305,6 +1306,7 @@ pub fn tick(m: &Mod) {
             combat::hits_given(m, client, &hits);
         }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
+        crate::timed(m, "net/onesync", || crate::entity_sync::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));

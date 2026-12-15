@@ -5,10 +5,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+
+use crate::batch::{DEFAULT_FALLBACK_MTU, DELTA_BATCH_TAG, UnpackedDeltaBatch, unpack_delta_batch};
+use crate::entity::{ClientEntityPacket, ServerEntityPacket};
 
 use crate::identity::Identity;
 use crate::meet::Ways;
@@ -381,6 +385,32 @@ impl View {
     }
 }
 
+/// Inbound OneSync entity messages pushed from QUIC worker tasks and drained
+/// exclusively on the main game thread (`ClientEntityManager::tick_frame`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum OneSyncIngress {
+    Reliable(ServerEntityPacket),
+    DeltaBatch(UnpackedDeltaBatch),
+}
+
+enum OneSyncEgress {
+    Reliable(ClientEntityPacket),
+    DatagramBatch(bytes::Bytes),
+}
+
+const ONESYNC_INGRESS_CAPACITY: usize = 2048;
+const ONESYNC_EGRESS_CAPACITY: usize = 1024;
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// How many states [`View::history`] keeps per player (a second at 20 Hz).
 pub const HISTORY: usize = 20;
 
@@ -438,6 +468,12 @@ pub struct Client {
     cmd: mpsc::UnboundedSender<Cmd>,
     events: Mutex<std::sync::mpsc::Receiver<Event>>,
     view: Arc<Mutex<View>>,
+    /// Bounded queue of inbound OneSync packets/batches drained on the main game thread.
+    onesync_ingress: Mutex<std::sync::mpsc::Receiver<OneSyncIngress>>,
+    /// Bounded outbound queue for OneSync reliable packets and packed `0xD1` datagram batches.
+    onesync_egress: mpsc::Sender<OneSyncEgress>,
+    /// Live QUIC path MTU (`conn.max_datagram_size()`) tracked atomically for `DatagramBatchPacker`.
+    onesync_mtu: Arc<AtomicUsize>,
     /// Removals asked for lately, so one is not sent again every tick while
     /// the answer is on its way (a round trip of 300 ms was 2,400 refusals
     /// in a quarter of an hour on the public server).
@@ -526,12 +562,31 @@ impl Client {
             .map_err(|e| Error::Io(e.to_string()))?;
         let (cmd, rx) = mpsc::unbounded_channel();
         let (etx, erx) = std::sync::mpsc::channel();
+        let (os_in_tx, os_in_rx) = std::sync::mpsc::sync_channel(ONESYNC_INGRESS_CAPACITY);
+        let (os_out_tx, os_out_rx) = mpsc::channel(ONESYNC_EGRESS_CAPACITY);
+        let onesync_mtu = Arc::new(AtomicUsize::new(DEFAULT_FALLBACK_MTU));
         let view = Arc::new(Mutex::new(View { status: format!("connecting to {}", code.clone().unwrap_or_else(|| addr.to_owned())), ..View::default() }));
         let (v, name) = (view.clone(), name.to_owned());
         let farewell = Arc::new(Farewell::default());
         let bye = farewell.clone();
+        let mtu_task = Arc::clone(&onesync_mtu);
         runtime.spawn(async move {
-            let why = match run((to, code, ways), name, identity, pin, hello, rx, etx.clone(), v.clone(), bye.clone()).await {
+            let why = match run(
+                (to, code, ways),
+                name,
+                identity,
+                pin,
+                hello,
+                rx,
+                etx.clone(),
+                v.clone(),
+                bye.clone(),
+                os_in_tx,
+                os_out_rx,
+                mtu_task,
+            )
+            .await
+            {
                 Ok(why) => why,
                 Err(e) => e.to_string(),
             };
@@ -543,7 +598,17 @@ impl Client {
             v.players.clear();
             let _ = etx.send(Event::Disconnected(why));
         });
-        Ok(Client { farewell, runtime: Some(runtime), cmd, events: Mutex::new(erx), view, removed: Mutex::new(std::collections::HashMap::new()) })
+        Ok(Client {
+            farewell,
+            runtime: Some(runtime),
+            cmd,
+            events: Mutex::new(erx),
+            view,
+            onesync_ingress: Mutex::new(os_in_rx),
+            onesync_egress: os_out_tx,
+            onesync_mtu,
+            removed: Mutex::new(std::collections::HashMap::new()),
+        })
     }
 
     /// For saying goodbye when the game ends ([`Farewell::say`]).
@@ -564,6 +629,37 @@ impl Client {
     pub fn events(&self) -> Vec<Event> {
         let rx = self.events.lock().unwrap_or_else(|e| e.into_inner());
         rx.try_iter().collect()
+    }
+
+    /// True when the connected server negotiated the [`crate::world::ONESYNC`] capability.
+    pub fn onesync_enabled(&self) -> bool {
+        let v = lock(&self.view);
+        v.id.is_some() && (v.mod_bits & crate::world::ONESYNC) != 0
+    }
+
+    /// Current dynamic QUIC datagram payload budget for [`crate::batch::DatagramBatchPacker`].
+    pub fn onesync_max_datagram_size(&self) -> usize {
+        let mtu = self.onesync_mtu.load(AtomicOrdering::Relaxed);
+        if mtu == 0 { DEFAULT_FALLBACK_MTU } else { mtu }
+    }
+
+    /// Drains all inbound OneSync reliable packets and unpacked delta batches queued since
+    /// the last call. Safe to call exclusively from the main game thread.
+    pub fn take_onesync_ingress(&self) -> Vec<OneSyncIngress> {
+        let rx = self.onesync_ingress.lock().unwrap_or_else(|e| e.into_inner());
+        rx.try_iter().collect()
+    }
+
+    /// Enqueues a reliable OneSync [`ClientEntityPacket`] without blocking the game thread.
+    pub fn send_onesync_reliable(&self, packet: ClientEntityPacket) {
+        if packet.is_valid() {
+            let _ = self.onesync_egress.try_send(OneSyncEgress::Reliable(packet));
+        }
+    }
+
+    /// Enqueues a pre-packed `0xD1` OneSync datagram batch without blocking the game thread.
+    pub fn send_onesync_delta_batch(&self, batch: bytes::Bytes) {
+        let _ = self.onesync_egress.try_send(OneSyncEgress::DatagramBatch(batch));
     }
 
     pub fn street_denied(&self,request:u32)->bool{lock(&self.view).street_denied==Some(request)}
@@ -811,6 +907,7 @@ fn failed_direct_join_keeps_hard_introducer_error() {
 /// Echo ticks (a second each) between automatic pings of every player.
 const AUTO_PING_EVERY: u32 = 3;
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     (to, code, ways): (Option<SocketAddr>, Option<String>, Ways),
     name: String,
@@ -821,6 +918,9 @@ async fn run(
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
     farewell: Arc<Farewell>,
+    onesync_ingress: std::sync::mpsc::SyncSender<OneSyncIngress>,
+    mut onesync_egress: mpsc::Receiver<OneSyncEgress>,
+    onesync_mtu: Arc<AtomicUsize>,
 ) -> Result<String, Error> {
     let bind: SocketAddr = if to.is_some_and(|t| t.is_ipv6()) { "[::]:0".parse().expect("address") } else { "0.0.0.0:0".parse().expect("address") };
     let socket = std::net::UdpSocket::bind(bind).and_then(|s| Shared::new(s, ways.test)).map_err(crate::socket::refused)?;
@@ -922,8 +1022,73 @@ async fn run(
     }
     let _ = events.send(Event::Connected { id, players: players.len() });
 
-    let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
-    let compact_states = lock(&view).mod_bits & crate::world::COMPACT_STATE != 0;
+    let (compact_poses, compact_states, onesync_enabled) = {
+        let bits = lock(&view).mod_bits;
+        (
+            bits & crate::world::COMPACT_POSE != 0,
+            bits & crate::world::COMPACT_STATE != 0,
+            bits & crate::world::ONESYNC != 0,
+        )
+    };
+    if onesync_enabled {
+        let mtu = conn.max_datagram_size().unwrap_or(DEFAULT_FALLBACK_MTU);
+        onesync_mtu.store(mtu, AtomicOrdering::Relaxed);
+    }
+    let _onesync_guard = if onesync_enabled {
+        let conn_os = conn.clone();
+        let ingress_tx = onesync_ingress.clone();
+        let mtu_ref = Arc::clone(&onesync_mtu);
+        let handle = tokio::spawn(async move {
+            let Ok((os_send, mut os_recv)) = conn_os.accept_bi().await else {
+                return;
+            };
+            let mut sender = crate::transport::EntityTransportSender::new(conn_os.clone(), os_send);
+            mtu_ref.store(sender.refresh_max_datagram_size(), AtomicOrdering::Relaxed);
+
+            // Dedicated reader task ensures `read_server_entity_packet` is never cancelled mid-frame.
+            let _reader_guard = AbortOnDrop(Some(tokio::spawn(async move {
+                loop {
+                    match crate::transport::read_server_entity_packet(&mut os_recv).await {
+                        Ok(Some(packet)) => {
+                            let _ = ingress_tx.try_send(OneSyncIngress::Reliable(packet));
+                        }
+                        Ok(None) => break,
+                        Err(crate::transport::TransportError::InvalidPacket) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })));
+
+            while let Some(frame) = onesync_egress.recv().await {
+                mtu_ref.store(sender.refresh_max_datagram_size(), AtomicOrdering::Relaxed);
+                match frame {
+                    OneSyncEgress::Reliable(packet) => {
+                        if let Err(err) = sender.send_client_packet(&packet).await
+                            && !matches!(err, crate::transport::TransportError::InvalidPacket)
+                        {
+                            break;
+                        }
+                    }
+                    OneSyncEgress::DatagramBatch(bytes) => {
+                        if let Err(err) = sender.send_datagram_batch(bytes)
+                            && !matches!(
+                                err,
+                                crate::transport::TransportError::DatagramTooLarge { .. }
+                                    | crate::transport::TransportError::SendDatagram(
+                                        quinn::SendDatagramError::TooLarge
+                                    )
+                            )
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        AbortOnDrop(Some(handle))
+    } else {
+        AbortOnDrop(None)
+    };
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
     let mut pings: HashMap<u64, (u32, Instant)> = HashMap::new();
@@ -1105,6 +1270,13 @@ async fn run(
                 if let Ok(b) = &d { crate::server::crowd_meter::note(Some(id), b); }
                 d
             } {
+                Ok(bytes) if onesync_enabled && bytes.first() == Some(&DELTA_BATCH_TAG) => {
+                    let mtu = conn.max_datagram_size().unwrap_or(DEFAULT_FALLBACK_MTU);
+                    onesync_mtu.store(mtu, AtomicOrdering::Relaxed);
+                    if let Ok(batch) = unpack_delta_batch(&bytes) {
+                        let _ = onesync_ingress.try_send(OneSyncIngress::DeltaBatch(batch));
+                    }
+                }
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         lock(&view).heard_voice(from, seq, frame);

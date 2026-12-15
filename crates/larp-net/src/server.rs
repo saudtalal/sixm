@@ -153,6 +153,28 @@ pub trait Scripts: Send + Sync {
     }
 }
 
+/// Server-side OneSync hook bridging peer QUIC streams and demuxed `0xD1` datagrams
+/// to the single-owner world actor (`apps/sixm-server/src/world_loop.rs`).
+pub trait OneSyncHook: Send + Sync {
+    /// Attaches a newly admitted OneSync-capable client's persistent bidirectional stream
+    /// and demuxed `0xD1` datagram receiver.
+    fn on_peer_attached(
+        &self,
+        player_id: u64,
+        initial_pos: [f32; 3],
+        conn: quinn::Connection,
+        send_stream: quinn::SendStream,
+        recv_stream: quinn::RecvStream,
+        datagram_rx: mpsc::Receiver<bytes::Bytes>,
+    );
+
+    /// Updates a connected player's authoritative position for 300 m scope and migration checks.
+    fn on_player_moved(&self, player_id: u64, pos: [f32; 3]);
+
+    /// Notifies the world actor when a player leaves for good (never fired for replaced connections).
+    fn on_player_disconnected(&self, player_id: u64);
+}
+
 /// How long an impact waits for the resources' verdict.
 pub const IMPACT_WAIT: Duration = Duration::from_millis(25);
 /// A player gets the states of entities this near (m) them, and of no others
@@ -486,6 +508,7 @@ struct Hub {
     resources: BTreeMap<String, Bundle>,
     voice_policy: Option<VoicePolicy>,
     scripts: Option<Arc<dyn Scripts>>,
+    onesync: Option<Arc<dyn OneSyncHook>>,
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
     object_relays: BTreeMap<u32, ObjectRelay>,
@@ -992,6 +1015,11 @@ impl Server {
     pub fn set_scripts(&self, scripts: Arc<dyn Scripts>) {
         hub(&self.hub).scripts = Some(scripts);
     }
+
+    /// Registers the OneSync world-actor bridge for peers negotiating [`crate::world::ONESYNC`].
+    pub fn set_onesync(&self, hook: Arc<dyn OneSyncHook>) {
+        hub(&self.hub).onesync = Some(hook);
+    }
 }
 
 /// Whom an event goes to.
@@ -1397,6 +1425,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         things: Default::default(),
         voice_policy: None,
         scripts: None,
+        onesync: None,
     }));
     let log: Log = Arc::new(log);
     let hub2 = shared.clone();
@@ -2420,10 +2449,40 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         peer.announced = true;
         h.tell_zone(h.zone_of(id), id, &ServerMsg::Joined { player: me.clone() });
     }
-    let scripts = || hub(&shared).scripts.clone();
-    if let Some(s) = scripts() {
+    let (scripts_hook, onesync_hook, onesync_active, initial_pos) = {
+        let h = hub(&shared);
+        let peer = h.peers.get(&id);
+        let active = peer.is_some_and(|p| (p.mod_bits & crate::world::ONESYNC) != 0);
+        let pos = peer.and_then(|p| p.pos).unwrap_or([0.0; 3]);
+        (h.scripts.clone(), h.onesync.clone(), active, pos)
+    };
+    if let Some(s) = scripts_hook {
         s.joined(&me);
     }
+    let onesync_dgram_tx: Option<mpsc::Sender<bytes::Bytes>> = if onesync_active {
+        if let Some(hook) = onesync_hook.as_ref() {
+            match conn.open_bi().await {
+                Ok((os_send, os_recv)) => {
+                    let (dgram_tx, dgram_rx) = mpsc::channel(256);
+                    hook.on_peer_attached(
+                        u64::from(id),
+                        initial_pos,
+                        conn.clone(),
+                        os_send,
+                        os_recv,
+                        dgram_rx,
+                    );
+                    Some(dgram_tx)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let scripts = || hub(&shared).scripts.clone();
 
     let writer = tokio::spawn(async move {
         // Notice always reaches F9. On a first visit, let the stock chat
@@ -2717,6 +2776,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 },
             },
             datagram = conn.read_datagram() => { if datagram.is_ok() { heard = Instant::now(); } match datagram {
+                Ok(bytes) if bytes.first() == Some(&crate::batch::DELTA_BATCH_TAG) => {
+                    if let Some(tx) = &onesync_dgram_tx {
+                        let _ = tx.try_send(bytes);
+                    }
+                }
                 Ok(bytes) if bytes.starts_with(b"TH1:") && things == Some(true) => {
                     if bytes.len() <= 192 && samples.take()
                         && let Ok(m) = serde_json::from_slice(&bytes[4..]) {
@@ -2862,6 +2926,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             }
                             h.hearing(&state,id)
                         };
+                        if onesync_active
+                            && let Some(hook) = onesync_hook.as_ref()
+                        {
+                            hook.on_player_moved(u64::from(id), state.pos);
+                        }
                         relay_to(others, || Datagram::State { from: id, state }.encode(),
                             |o, out| o.send(Kind::State(Thing::Player(id), said(&state)), out));
                     }
@@ -2920,6 +2989,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         }
     };
     // Away for a moment: hold the place until the same key comes back.
+    drop(onesync_dgram_tx);
     writer.abort();
     hub(&shared).reset_things(id, session, false);
     let mine = |h: &Hub| h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id());
@@ -2952,7 +3022,7 @@ fn take_if_current<T>(peers: &mut BTreeMap<u32,T>, id: u32, current: impl FnOnce
 /// theirs any more.
 fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> bool {
     let id = me.id;
-    let (handed, removed, scripts) = {
+    let (handed, removed, scripts, onesync) = {
         let mut h = hub(shared);
         let Some(peer) = take_if_current(&mut h.peers, id, |p| p.conn.stable_id() == connection) else { return false };
         h.retire_things(id);
@@ -2966,9 +3036,11 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
         for &object in &removed { h.tell_zone(zone, 0, &ServerMsg::Removed { object }); }
         let scripts = if peer.announced { h.scripts.clone() } else { None };
-        (handed, removed, scripts)
+        let onesync = if (peer.mod_bits & crate::world::ONESYNC) != 0 { h.onesync.clone() } else { None };
+        (handed, removed, scripts, onesync)
     };
     // External callbacks and logs must not run with the hub locked.
+    if let Some(hook) = onesync { hook.on_player_disconnected(u64::from(id)); }
     if let Some(s) = scripts { s.left(me); }
     for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
     for oid in removed { log(format!("object {oid} removed (no one left)")); }

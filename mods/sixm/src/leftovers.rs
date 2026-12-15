@@ -127,7 +127,7 @@ pub(crate) fn tick(m: &Mod) {
             skip(1);
             continue;
         }
-        if Some(e.guid) == player || puppets::is_puppet(e.guid) || crate::objects::is_object(e.guid) || crate::is_ours(e.guid) {
+        if Some(e.guid) == player || puppets::is_puppet(e.guid) || crate::objects::is_object(e.guid) || crate::is_ours(e.guid) || crate::entity_sync::is_synced_entity(e.guid) {
             skip(2);
             continue;
         }

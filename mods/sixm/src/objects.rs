@@ -372,7 +372,7 @@ pub fn enroll_driver(m:&Mod,c:&Client,ped:Guid,car:Guid,s:&larp_net::PlayerState
     if s.seat!=-1 || s.vehicle==0 || world::seat_occupant(m,car,-1)!=Some(Some(ped)) {return false}
     // No claim against mission/script cars, existing parking grants, or locally generated replicas.
     if crate::parked::pending_car(car) {return true}
-    if crate::is_ours(car)||crate::puppets::is_puppet(car)||crate::npcs::is_shared(car) {return false}
+    if crate::is_ours(car)||crate::puppets::is_puppet(car)||crate::npcs::is_shared(car)||crate::entity_sync::is_synced_entity(car) {return false}
     match m.call(larp_mod_api::natives::IS_ENTITY_A_MISSION_ENTITY,&larp_mod_api::Args::new().guid(car)).map(|r|r.bool()) {Some(true)=>return false,None=>return true,_=>{}}
     let Some((request,new))=street_book().request(session,car,s.vehicle) else{return true};
     if c.street_denied(request){return false}
