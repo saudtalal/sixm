@@ -1122,3 +1122,152 @@ fn resources_hear_deaths_and_respawns() {
     drop((a, b, server));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn onesync_resource_cleanup_on_restart_and_stop() {
+    use std::sync::atomic::AtomicUsize;
+
+    use larp_net::batch::DEFAULT_FALLBACK_MTU;
+    use larp_net::entity::{ClientEntityPacket, ServerEntityPacket, Vec3};
+    use tokio::sync::mpsc as tokio_mpsc;
+
+    use crate::messages::{NetToWorld, ServerOutboundFrame};
+    use crate::world_loop::WorldActorHandle;
+
+    let root = std::env::temp_dir().join(format!("sixm-onesync-res-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("patrol");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    let script = r#"
+        local ped = spawnSharedPed("s_m_y_cop_01", 4.0, 0.0, 0.0, 90.0, "weapon_carbinerifle")
+        onSharedPedDied(function(netId, killerId)
+            print("patrol_died:" .. tostring(netId) .. ":" .. tostring(killerId))
+        end)
+    "#;
+    std::fs::write(dir.join("server.luau"), script).unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+
+    let mut actor = rt.block_on(async { WorldActorHandle::spawn() });
+    let (p1_tx, mut p1_rx) = tokio_mpsc::channel(64);
+    rt.block_on(async {
+        actor
+            .net_tx
+            .send(NetToWorld::PlayerConnected {
+                player_id: 11,
+                initial_pos: Vec3::ZERO,
+                out_tx: p1_tx,
+                max_datagram_size: Arc::new(AtomicUsize::new(DEFAULT_FALLBACK_MTU)),
+            })
+            .await
+            .unwrap();
+    });
+
+    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs_clone = logs.clone();
+    let bridge = OneSyncBridge {
+        cmd_tx: actor.script_cmd_tx.clone(),
+        event_rx: actor.script_event_rx.take().unwrap(),
+    };
+    let resources = Resources::configured_with_onesync(
+        crate::database::Engine::new(root.join("data"), Default::default()),
+        &server,
+        root.clone(),
+        Admins::default(),
+        Some(bridge),
+        move |line| logs_clone.lock().unwrap().push(line),
+    );
+
+    let recv_reliable = |rx: &mut tokio_mpsc::Receiver<ServerOutboundFrame>| -> ServerEntityPacket {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match rx.recv().await.expect("player channel closed") {
+                        ServerOutboundFrame::Reliable(pkt) => return pkt,
+                        ServerOutboundFrame::DatagramBatch(_) => continue,
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for reliable packet")
+        })
+    };
+
+    // Initial load spawns ped 1.
+    let first_ped = match recv_reliable(&mut p1_rx) {
+        ServerEntityPacket::SpawnEntity { net_id, .. } => net_id,
+        other => panic!("expected initial SpawnEntity, got {other:?}"),
+    };
+
+    // Kill first_ped and verify onSharedPedDied fires inside the resource VM.
+    rt.block_on(async {
+        actor
+            .net_tx
+            .send(NetToWorld::EntityPacket {
+                player_id: 11,
+                packet: ClientEntityPacket::ReportPedDamage {
+                    net_id: first_ped,
+                    damage: 100,
+                    weapon_hash: 0x83BF_0278,
+                    is_headshot: true,
+                },
+            })
+            .await
+            .unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let expected_log = format!("patrol_died:{first_ped}:11");
+    while Instant::now() < deadline {
+        if logs.lock().unwrap().iter().any(|l| l.contains(&expected_log)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        logs.lock().unwrap().iter().any(|l| l.contains(&expected_log)),
+        "expected `{expected_log}` in logs: {:?}",
+        *logs.lock().unwrap()
+    );
+
+    // Restarting `patrol` spawns a fresh ped and despawns ONLY `first_ped`.
+    assert!(resources.console("restart patrol").contains("restarted"));
+    let mut second_ped = None;
+    let mut saw_first_despawn = false;
+    for _ in 0..8 {
+        match recv_reliable(&mut p1_rx) {
+            ServerEntityPacket::SpawnEntity { net_id, .. } if net_id != first_ped => {
+                second_ped = Some(net_id);
+            }
+            ServerEntityPacket::DespawnEntity { net_id } if net_id == first_ped => {
+                saw_first_despawn = true;
+            }
+            _ => {}
+        }
+        if second_ped.is_some() && saw_first_despawn {
+            break;
+        }
+    }
+    let second_ped = second_ped.expect("restart must spawn a new ped");
+    assert!(saw_first_despawn, "restart must despawn the previous load's ped");
+
+    // Stopping `patrol` despawns `second_ped` via ScriptCommand::CleanupResource.
+    assert!(resources.console("stop patrol").contains("stopped"));
+    let mut saw_second_despawn = false;
+    for _ in 0..8 {
+        if let ServerEntityPacket::DespawnEntity { net_id } = recv_reliable(&mut p1_rx)
+            && net_id == second_ped
+        {
+            saw_second_despawn = true;
+            break;
+        }
+    }
+    assert!(saw_second_despawn, "stop must despawn the active load's ped");
+
+    assert!(resources.settle(Duration::from_secs(2)));
+    rt.block_on(actor.shutdown());
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}

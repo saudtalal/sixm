@@ -34,6 +34,7 @@
 
 pub mod fivem;
 pub mod nui;
+pub mod ped_api;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -406,6 +407,24 @@ impl Vm {
             self.deadline.set(None);
         }
         r.map_err(err)
+    }
+
+    /// Registers OneSync shared ped/vehicle host functions and `onSharedPedDied`
+    /// callbacks into this sandboxed VM's writable environment table.
+    pub fn enable_onesync_peds(
+        &self,
+        resource_tag: impl Into<String>,
+        host: std::sync::Arc<dyn ped_api::PedHost>,
+    ) -> Result<(), String> {
+        ped_api::register_ped_api_in(&self.lua, &self.env, resource_tag, host).map_err(err)?;
+        ped_api::register_ped_events_in(&self.lua, &self.env).map_err(err)
+    }
+
+    /// Dispatches a OneSync `PedDied` event to this VM's `onSharedPedDied` listeners
+    /// under the VM's per-call execution deadline.
+    pub fn dispatch_ped_died(&self, event: &ped_api::PedDiedPayload) -> Vec<String> {
+        self.guarded(|| Ok(ped_api::dispatch_ped_died(&self.lua, event)))
+            .unwrap_or_else(|e| vec![e])
     }
 
     /// Installs the page callback registry only in a VM with a declared UI page.

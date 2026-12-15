@@ -162,6 +162,12 @@ pub fn admin_key(admins: &Admins, key: &str, fluxer: Option<&larp_net::fluxer::A
     larp_net::server::is_admin(&admins.read().unwrap_or_else(|e| e.into_inner()), key, fluxer)
 }
 
+/// Channel endpoints connecting the server's resources thread to the OneSync world actor.
+pub struct OneSyncBridge {
+    pub cmd_tx: tokio::sync::mpsc::Sender<crate::messages::ScriptCommand>,
+    pub event_rx: tokio::sync::mpsc::UnboundedReceiver<crate::messages::ScriptEvent>,
+}
+
 /// The resources' thread, for the console.
 pub struct Resources {
     tx: mpsc::Sender<In>,
@@ -170,6 +176,7 @@ pub struct Resources {
 impl Resources {
     /// Loads the resources in `dir` and starts their thread; the server
     /// tells it of players from now on.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(server: &larp_net::server::Server, dir: PathBuf, admins: Admins, log: impl Fn(String) + Send + 'static) -> Resources {
         Self::configured(
             crate::database::Engine::new(dir.join("../data"), Default::default()),
@@ -179,6 +186,7 @@ impl Resources {
             log,
         )
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn configured(
         db: crate::database::Engine,
         server: &larp_net::server::Server,
@@ -186,12 +194,23 @@ impl Resources {
         admins: Admins,
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
+        Self::configured_with_onesync(db, server, dir, admins, None, log)
+    }
+
+    pub fn configured_with_onesync(
+        db: crate::database::Engine,
+        server: &larp_net::server::Server,
+        dir: PathBuf,
+        admins: Admins,
+        onesync: Option<OneSyncBridge>,
+        log: impl Fn(String) + Send + 'static,
+    ) -> Resources {
         let (tx, rx) = mpsc::channel();
         server.set_scripts(Arc::new(ToThread(tx.clone())));
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, Box::new(log)).run(rx))
+            .spawn(move || Host::new(db, handle, dir, admins, onesync, Box::new(log)).run(rx))
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -228,10 +247,32 @@ impl Drop for Cars {
     fn drop(&mut self) { self.0.stop_cars(&self.1); }
 }
 
+/// Per-load RAII guard that sends `ScriptCommand::CleanupResource` on stop, restart,
+/// failed load, or server shutdown without affecting a replacement load's entities.
+struct OneSyncEntities {
+    host: Option<crate::script_runner::ChannelPedHost>,
+    tag: String,
+}
+
+impl OneSyncEntities {
+    fn cleanup(&mut self) {
+        if let Some(host) = self.host.take() {
+            let _ = host.cleanup_resource(&self.tag);
+        }
+    }
+}
+
+impl Drop for OneSyncEntities {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 struct Running {
     db: crate::database::Session,
     lease: registry::Lease,
     _cars: Cars,
+    onesync: OneSyncEntities,
     vm: Vm,
     manifest: Manifest,
     has_client: bool,
@@ -247,6 +288,9 @@ struct Host {
     world: registry::World,
     projection: projection::Projection,
     places: places::Sampler,
+    onesync_host: Option<crate::script_runner::ChannelPedHost>,
+    onesync_events: Option<tokio::sync::mpsc::UnboundedReceiver<crate::messages::ScriptEvent>>,
+    next_onesync_gen: u64,
     running: BTreeMap<String, Running>,
     later: std::rc::Rc<std::cell::RefCell<Vec<Later>>>,
     /// Every resource's commands, kept for `commands()`, with the resource
@@ -354,8 +398,16 @@ impl Host {
         handle: Handle,
         dir: PathBuf,
         admins: Admins,
+        onesync: Option<OneSyncBridge>,
         log: Box<dyn Fn(String) + Send>,
     ) -> Host {
+        let (onesync_host, onesync_events) = match onesync {
+            Some(bridge) => (
+                Some(crate::script_runner::ChannelPedHost::new(bridge.cmd_tx)),
+                Some(bridge.event_rx),
+            ),
+            None => (None, None),
+        };
         Host {
             db,
             session: Default::default(),
@@ -366,6 +418,9 @@ impl Host {
             world: registry::World::default(),
             projection: Default::default(),
             places: Default::default(),
+            onesync_host,
+            onesync_events,
+            next_onesync_gen: 0,
             running: BTreeMap::new(),
             later: Default::default(),
             commands: Default::default(),
@@ -435,9 +490,40 @@ impl Host {
                     (self.log)(format!("[{name}] error: {e}"));
                 }
             }
+            self.drain_onesync_events();
             self.do_later();
             self.sample_places();
             self.projection.tick(&self.handle,&self.world);
+        }
+    }
+
+    fn drain_onesync_events(&mut self) {
+        let Some(rx) = self.onesync_events.as_mut() else {
+            return;
+        };
+        let mut died_events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let crate::messages::ScriptEvent::PedDied {
+                net_id,
+                killer_id,
+                weapon_hash,
+                pos,
+            } = event
+            {
+                died_events.push(sixm_script::ped_api::PedDiedPayload {
+                    net_id,
+                    killer_id,
+                    weapon_hash,
+                    pos,
+                });
+            }
+        }
+        for payload in &died_events {
+            for (name, r) in &self.running {
+                for e in r.vm.dispatch_ped_died(payload) {
+                    (self.log)(format!("[{name}] error: {e}"));
+                }
+            }
         }
     }
 
@@ -450,10 +536,13 @@ impl Host {
             In::Settle(done) => {
                 // Stop callbacks can still submit their final saves. Only then
                 // seal admission and fence all four workers.
-                for resource in self.running.values() {
+                for resource in self.running.values_mut() {
                     resource.vm.fire("resource_stopping", &[]);
+                    resource.onesync.cleanup();
                     resource.db.stop();
                 }
+                self.onesync_host = None;
+                self.onesync_events = None;
                 self.db.settle(done);
             }
             In::Left(p) => {
@@ -650,10 +739,11 @@ impl Host {
 
     fn stop(&mut self, name: &str) -> String {
         match self.running.remove(name) {
-            Some(r) => {
+            Some(mut r) => {
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
                 r.lease.seal();
                 r.vm.fire("resource_stopping", &[]);
+                r.onesync.cleanup();
                 r.db.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
@@ -671,6 +761,9 @@ impl Host {
             return format!("`{name}` is no resource name (letters, digits, - and _)");
         }
         let dir = self.dir.join(name);
+        self.next_onesync_gen = self.next_onesync_gen.wrapping_add(1);
+        let onesync_tag = format!("{name}#{}", self.next_onesync_gen);
+        let onesync_host = self.onesync_host.clone();
         let loaded = (|| -> Result<Running, String> {
             let (manifest, fx) = match fivem::file(&dir) {
                 Some(file) => fivem::load(&dir, file).map(|(m, fx)| (m, Some(fx)))?,
@@ -686,7 +779,14 @@ impl Host {
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
+            let onesync = OneSyncEntities {
+                host: onesync_host.clone(),
+                tag: onesync_tag.clone(),
+            };
             self.api(&vm, cars.1.clone())?;
+            if let Some(host) = &onesync_host {
+                vm.enable_onesync_peds(onesync_tag.clone(), Arc::new(host.clone()))?;
+            }
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
@@ -733,15 +833,17 @@ impl Host {
                 manifest,
                 has_client,
                 _cars: cars,
+                onesync,
             })
         })();
         match loaded {
             Ok(r) => {
                 let again = self.running.contains_key(name);
                 let had_client = self.running.get(name).is_some_and(|o| o.has_client);
-                if let Some(old) = self.running.remove(name) {
+                if let Some(mut old) = self.running.remove(name) {
                     old.lease.seal();
                     old.vm.fire("resource_stopping", &[]);
+                    old.onesync.cleanup();
                     old.db.stop();
                 }
                 if had_client && !r.has_client {

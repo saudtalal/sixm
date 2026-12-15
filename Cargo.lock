@@ -2785,6 +2785,7 @@ name = "sixm-script"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "larp-net",
  "mlua",
  "serde",
  "serde_json",

@@ -42,7 +42,6 @@ pub enum NetToWorld {
 
 /// Synchronous host commands sent from the dedicated Luau OS thread (`Phase 3`) to `run_world_loop`.
 #[derive(Debug)]
-#[allow(dead_code)] // Consumed by Phase 3 Luau script_runner / ChannelPedHost.
 pub enum ScriptCommand {
     SpawnPed {
         resource_name: String,
@@ -87,7 +86,6 @@ pub enum ScriptCommand {
 
 /// Asynchronous world events emitted by `run_world_loop` to the dedicated Luau OS thread (`Phase 3`).
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // Drained by Phase 3 Luau script_runner.
 pub enum ScriptEvent {
     PedDied {
         net_id: NetId,

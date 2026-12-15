@@ -73,6 +73,7 @@ mod reach;
 mod resources;
 mod scaffold;
 mod restart;
+mod script_runner;
 mod store;
 mod database;
 mod weather;
@@ -857,14 +858,22 @@ fn serve(
         let engine = database::Engine::new(config_path.with_file_name("data"), settings);
         let db_owner = engine.owner_console();
         let outstanding = engine.pending_writes.clone();
-        let resources = resources::Resources::configured(
+        let mut onesync_actor = world_loop::WorldActorHandle::spawn();
+        let onesync_bridge = onesync_actor
+            .script_event_rx
+            .take()
+            .map(|event_rx| resources::OneSyncBridge {
+                cmd_tx: onesync_actor.script_cmd_tx.clone(),
+                event_rx,
+            });
+        let resources = resources::Resources::configured_with_onesync(
             engine,
             &server,
             resource_dir.clone(),
             admins.keys.clone(),
+            onesync_bridge,
             |line| println!("{} {line}", stamp()),
         );
-        let onesync_actor = world_loop::WorldActorHandle::spawn();
         let port = server.addr.port();
         if to.listing.port == 0 {
             to.listing.port = port;
@@ -1110,9 +1119,10 @@ fn serve(
         let on_list = reach.on_list();
         let router = tokio::task::spawn_blocking(move || reach.close());
         let left = server.goodbye().await;
-        onesync_actor.shutdown().await;
-        // Those who did leave in time are handled in any case.
+        // Those who did leave in time are handled in any case; settle resources first
+        // so resource_stopping & CleanupResource complete before the world actor stops.
         let drained = resources.settle(std::time::Duration::from_secs(10));
+        onesync_actor.shutdown().await;
         if !drained {
             if let Some(restart::Prepared::Update(update)) = restart_next.take() {
                 update.discard();
